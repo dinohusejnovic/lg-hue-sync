@@ -755,6 +755,10 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
     let mut tv_events = tv_events::TvEvents::start(shutdown.clone());
     let web_shutdown = CancellationToken::new();
+    let status_mqtt_task = config
+        .status_mqtt
+        .clone()
+        .map(|settings| shared_state.start_mqtt(settings, web_shutdown.clone()));
     let web_tasks = match start_web_server(
         8088,
         config.bonjour_enabled,
@@ -852,7 +856,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         watchdog.tick();
 
         let observation = update_tv_observation(&mut tv_events, &shared_state);
-        signal_hold.observe(observation.video.as_ref(), std::time::Instant::now());
+        signal_hold.observe(observation.video.as_deref(), std::time::Instant::now());
         source_policy.observe(crate::capture_source::compatible_for(
             observation.source,
             app_sources_supported,
@@ -1562,7 +1566,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             let detected = if capture.fixed_cadence() {
                 Some(60.0)
             } else {
-                tv_events::frame_rate(observation.video.as_ref())
+                tv_events::frame_rate(observation.video.as_deref())
             };
             if let Some(new_fps) = detected {
                 let clamped = new_fps.clamp(20.0, 60.0);
@@ -1950,7 +1954,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             }
             Err(e) => {
                 shared_state.set_sync_state(SyncState::Recovering, Some(e.to_string()));
-                let delay = match capture_recovery.failed(&e) {
+                let delay = match capture_recovery
+                    .failed(&e, signal_hold.active(std::time::Instant::now()))
+                {
                     RecoveryAction::Retry => {
                         if !runtime::wait_for_capture_retry(frame_interval, &shutdown).await {
                             break 'sync_loop;
@@ -2025,7 +2031,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                     if let Some(new_fps) = tv_events::frame_rate(
                         update_tv_observation(&mut tv_events, &shared_state)
                             .video
-                            .as_ref(),
+                            .as_deref(),
                     ) {
                         let clamped = new_fps.clamp(20.0, 60.0);
                         if (clamped - target_fps).abs() > 0.5 {
@@ -2110,6 +2116,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     pending_commands.shutdown(command_rx);
     tv_events.close().await;
     web_shutdown.cancel();
+    if let Some(task) = status_mqtt_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
     if let Some(task) = mqtt_task {
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
@@ -2136,7 +2145,14 @@ fn update_tv_observation(
     {
         shared.observe_display_power(enabled, received_at);
     }
-    *shared.video_status.write().unwrap() = snapshot.video.clone();
+    let mut video = shared.video_status.write().unwrap();
+    if match (&*video, &snapshot.video) {
+        (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+        (None, None) => false,
+        _ => true,
+    } {
+        *video = snapshot.video.clone();
+    }
     snapshot
 }
 

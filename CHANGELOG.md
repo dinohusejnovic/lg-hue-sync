@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-14
+
+- Merge upstream 1.5.1: QSync Home Assistant card controls and diagnostics, an optional Home Assistant blueprint, letterbox bar cropping after downscaling, and gentler capture recovery during HDMI format changes.
+- The upstream status snapshot publisher is optional and has its own `status_mqtt` config section, so the fork's Home Assistant MQTT bridge keeps its documented `mqtt` section.
+- Keep the VtHistogram DRM capture backend first, the fixed 60 Hz cadence, per-light strobe boost, the Dynamic response mode, the sticky manual Stop and Magic Remote TV mode unchanged.
+
+## [1.5.1] - 2026-12-01
+
+- Keep the last light colours through reported HDMI timing and SDR, HDR10 or Dolby Vision changes. Resume on the first ready, non-black frame within the existing five-second hold.
+- Retry temporarily unavailable frames on the current capture session during a detected switch. Reused buffer addresses no longer trigger capture restarts.
+- Update Rust, dashboard, Home Assistant test and build dependencies.
+- Move the independent Hue and Nanoleaf sync switches to the top of the Home Assistant card, remove duplicate connection rows and links, and tighten the spacing between panels.
+
+## [1.5.0] - 2026-11-19
+
+- Give Screen sync and Display large switches on the Home Assistant card and remove its LG media player row.
+- Add horizontally draggable calibration dials and collapsible diagnostics that refresh after HDMI capture settles.
+- Include a Home Assistant automation blueprint to pause screen sync after sustained room brightness.
+
+## [1.4.3-beta.4] - 2026-11-13
+
+- Animate the selection indicator for the three Home Assistant ambient presets and request Companion app selection haptics.
+- Group the existing calibration sliders, processing switches, and save controls in Advanced tuning. The beta 3 TV daemon supports these controls.
+
+## [1.4.3-beta.3] - 2026-11-13
+
+- Add a Home Assistant Sections preset, ambient preset buttons, advanced tuning entities, linked LG TV controls, signal diagnostics and pipeline activity events.
+- Add optional MQTT status and availability publishing, independent of Bonjour.
+
+## [1.4.3-beta.2] - 2026-11-13
+
+- Show Hue sampling boxes and Nanoleaf perimeter segments over the Home Assistant HDMI preview.
+- Size the Home Assistant relay buffer for full preview frames.
+
+## [1.4.3-beta.1] - 2026-11-13
+
+- Add an opt-in live HDMI thumbnail to the Home Assistant QSync card using the existing TV preview stream.
+- The preview works with the existing 1.4.1 and 1.4.2 TV daemons.
+
+## [1.4.2] - 2026-11-13
+
+- Link QSync to its LG webOS TV in Home Assistant using the TV's registered MAC addresses.
+- Add optional Hue Bridge and Nanoleaf controller shortcuts to the QSync dashboard card. Choose the devices in setup or Reconfigure. This works with the 1.4.1 TV daemon.
+
+## [1.4.1] - 2026-11-13
+
+- Align the QSync daemon, webOS launcher, and Home Assistant integration versions.
+- Bundle the theme-aware QSync dashboard card, visualization controls, and diagnostics for Home Assistant.
+
+- Publish dashboard and Home Assistant status over server-sent events. Collect extended diagnostics on demand.
+- Add an opt-in live HDMI thumbnail preview.
+- Reuse cached video event data across capture ticks and log native capture initialization and release timings.
+- Update the TV daemon before updating in HACS if the installed daemon does not yet expose `/api/status/events`. The QSync 1.2.0 TV trial already supports this endpoint.
 ## [1.3.0] - 2026-11-07
 
 ### Changed

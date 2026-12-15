@@ -1,6 +1,6 @@
 use crate::{capture_source::CaptureSource, tv_power::PowerObservation};
 use serde_json::Value;
-use std::{future::pending, time::Duration};
+use std::{future::pending, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -16,6 +16,7 @@ struct Signal {
     width: u64,
     height: u64,
     frame_rate_millihz: Option<u64>,
+    dynamic_range: crate::video_mode::DynamicRange,
 }
 
 pub fn frame_rate(video: Option<&Value>) -> Option<f64> {
@@ -42,6 +43,21 @@ pub fn frame_rate(video: Option<&Value>) -> Option<f64> {
     (rate.is_finite() && rate > 0.0 && rate <= 1000.0).then_some(rate)
 }
 
+impl Signal {
+    fn changed_from(self, previous: Self) -> bool {
+        use crate::video_mode::DynamicRange::Unknown;
+        let range_changed = previous.dynamic_range != Unknown
+            && self.dynamic_range != Unknown
+            && previous.dynamic_range != self.dynamic_range;
+        range_changed
+            || self.ready != previous.ready
+            || self.port != previous.port
+            || self.width != previous.width
+            || self.height != previous.height
+            || self.frame_rate_millihz != previous.frame_rate_millihz
+    }
+}
+
 fn hdmi_signal(value: &Value) -> Option<Signal> {
     if value["returnValue"] != true {
         return None;
@@ -59,6 +75,10 @@ fn hdmi_signal(value: &Value) -> Option<Signal> {
             && main["muted"] != true
             && width > 0
             && height > 0,
+        dynamic_range: main["videoInfo"]["hdrType"]
+            .as_str()
+            .map(crate::video_mode::parse_range)
+            .unwrap_or(crate::video_mode::DynamicRange::Unknown),
         port: main["connectedSourcePort"].as_u64(),
         width,
         height,
@@ -83,7 +103,7 @@ impl SignalTransitionHold {
         if self.since.is_none()
             && self
                 .previous
-                .is_some_and(|previous| previous.ready && previous != signal)
+                .is_some_and(|previous| previous.ready && signal.changed_from(previous))
         {
             self.since = Some(now);
         }
@@ -117,6 +137,27 @@ impl SignalTransitionHold {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn same_timing_hdr_switch_holds_until_picture_returns() {
+        let now = std::time::Instant::now();
+        let mut video = json!({"returnValue":true,"video":[{"sink":"MAIN","connected":true,
+            "connectedSource":"HDMI","width":3840,"height":2160,"frameRate":60}]});
+        let mut hold = SignalTransitionHold::default();
+        hold.observe(Some(&video), now);
+        for (mode, expected) in [
+            ("none", false),
+            ("SDR", false),
+            ("HDR10", true),
+            ("DolbyVision", true),
+            ("none", true),
+        ] {
+            video["video"][0]["videoInfo"] = json!({"hdrType":mode});
+            hold.observe(Some(&video), now);
+            assert_eq!(hold.hold_frame(true, now), expected);
+            assert!(!hold.hold_frame(false, now));
+        }
+    }
 
     #[test]
     fn transitions_hold_only_after_known_signal_and_release_on_picture_timeout_or_reset() {
@@ -172,12 +213,12 @@ pub struct Snapshot {
     pub source: CaptureSource,
     pub power: PowerObservation,
     pub power_received_at: Option<std::time::Instant>,
-    pub video: Option<Value>,
+    pub video: Option<Arc<Value>>,
 }
 
 #[derive(Clone)]
 struct EventValue {
-    value: Value,
+    value: Arc<Value>,
     received_at: std::time::Instant,
 }
 
@@ -261,10 +302,13 @@ fn start_feed(
 fn publish(sender: &watch::Sender<Option<EventValue>>, value: Option<Value>) {
     let received_at = std::time::Instant::now();
     sender.send_if_modified(|current| {
-        if current.as_ref().map(|event| &event.value) == value.as_ref() {
+        if current.as_ref().map(|event| event.value.as_ref()) == value.as_ref() {
             return false;
         }
-        *current = value.map(|value| EventValue { value, received_at });
+        *current = value.map(|value| EventValue {
+            value: Arc::new(value),
+            received_at,
+        });
         true
     });
 }

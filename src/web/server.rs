@@ -8,7 +8,10 @@ use crate::{
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse, Response,
+    },
     routing::get,
     serve::ListenerExt,
     Json, Router,
@@ -366,7 +369,7 @@ pub enum SyncState {
     UnsupportedSource,
 }
 
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 struct SyncStatus {
     requested_running: bool,
     pipeline_state: SyncState,
@@ -396,7 +399,10 @@ pub struct SharedState {
     preview_render_gate: Arc<Semaphore>,
     preview_render_started: std::sync::Mutex<Option<std::time::Instant>>,
     diagnostics: RwLock<Diagnostics>,
-    pub video_status: RwLock<Option<serde_json::Value>>,
+    diagnostics_sample: Mutex<()>,
+    pub video_status: RwLock<Option<Arc<serde_json::Value>>>,
+    status_changed: watch::Sender<()>,
+    status_shutdown: CancellationToken,
     sync_status: RwLock<SyncStatus>,
     command_tx: mpsc::Sender<ControlCommand>,
     /// Capture polling ceiling, not the media frame rate.
@@ -441,7 +447,10 @@ impl SharedState {
             preview_render_gate: Arc::new(Semaphore::new(1)),
             preview_render_started: std::sync::Mutex::new(None),
             diagnostics: RwLock::new(Diagnostics::default()),
+            diagnostics_sample: Mutex::new(()),
             video_status: RwLock::new(None),
+            status_changed: watch::channel(()).0,
+            status_shutdown: CancellationToken::new(),
             sync_status: RwLock::new(SyncStatus {
                 requested_running: true,
                 pipeline_state: SyncState::Starting,
@@ -507,6 +516,7 @@ impl SharedState {
 
     pub fn mark_presets_saved(&self, saved: BTreeMap<String, PresetTuning>) {
         *self.saved_presets.write().unwrap() = saved;
+        self.publish_status();
     }
 
     fn preset_modified(&self) -> bool {
@@ -538,11 +548,15 @@ impl SharedState {
         }
         self.apply_settings_locked(settings).await?;
         *self.active_preset.write().unwrap() = Some(name);
+        self.publish_status();
         Ok(())
     }
 
     pub fn set_fps(&self, fps: f32) {
-        self.fps_x100.store((fps * 100.0) as u32, Ordering::Relaxed);
+        let value = (fps * 100.0) as u32;
+        if self.fps_x100.swap(value, Ordering::Relaxed) != value {
+            self.publish_status();
+        }
     }
 
     pub fn get_fps(&self) -> f32 {
@@ -552,6 +566,13 @@ impl SharedState {
     pub fn set_light_update_fps(&self, fps: f32) {
         self.light_updates_x100
             .store((fps * 100.0) as u32, Ordering::Relaxed);
+        self.publish_status();
+    }
+
+    fn publish_status(&self) {
+        if self.status_changed.receiver_count() > 0 {
+            self.status_changed.send_replace(());
+        }
     }
 
     pub fn light_update_fps(&self) -> f32 {
@@ -569,17 +590,18 @@ impl SharedState {
         }
         self.display_off.store(!enabled, Ordering::Relaxed);
         *observed_at = Some(received_at);
+        self.publish_status();
     }
 
     pub fn set_tv_power_state(&self, active: Option<bool>) {
-        self.tv_power_state.store(
-            match active {
-                Some(true) => 1,
-                Some(false) => 2,
-                None => 0,
-            },
-            Ordering::Relaxed,
-        );
+        let value = match active {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        };
+        if self.tv_power_state.swap(value, Ordering::Relaxed) != value {
+            self.publish_status();
+        }
     }
 
     pub fn set_sync_state(&self, state: SyncState, error: Option<String>) {
@@ -589,12 +611,18 @@ impl SharedState {
             self.nv12_stream.clear();
         }
         let mut status = self.sync_status.write().unwrap();
+        if status.pipeline_state == state && status.last_error == error {
+            return;
+        }
         status.pipeline_state = state;
         status.last_error = error;
+        drop(status);
+        self.publish_status();
     }
 
     pub fn set_requested_running(&self, requested: bool) {
         self.sync_status.write().unwrap().requested_running = requested;
+        self.publish_status();
     }
 
     async fn send_command(&self, command: ControlCommand) -> Result<(), ApiError> {
@@ -610,6 +638,8 @@ impl SharedState {
             _ => {}
         }
         permit.send(command);
+        drop(status);
+        self.publish_status();
         Ok(())
     }
 
@@ -636,6 +666,7 @@ impl SharedState {
             .map_err(|_| ApiError::SetupFailed("sync controller is unavailable".to_string()))?;
         *self.current_settings.write().unwrap() = settings.clone();
         permit.send(ControlCommand::ApplySettings(settings));
+        self.publish_status();
         Ok(())
     }
 }
@@ -649,6 +680,8 @@ struct AppState {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 struct StatusResponse {
+    version: &'static str,
+    settings_patch_supported: bool,
     active_preset: Option<String>,
     preset_modified: bool,
     diagnostics: Diagnostics,
@@ -668,6 +701,8 @@ struct StatusResponse {
     capture_hardware: bool,
     capture_resolution: String,
     settings: LiveSettings,
+    display_enabled: Option<bool>,
+    visualization_modes: VisualizationModes,
     nanoleaf_colors: Vec<RgbColor>,
     hue_colors: Vec<(u8, RgbColor)>,
     hue_zones: Vec<LightZone>,
@@ -701,6 +736,40 @@ impl HistogramCounters {
             failed_reads: get(&h::FAILED_READS),
             read_ns_total: get(&h::READ_NS_TOTAL),
             read_ns_max: get(&h::READ_NS_MAX),
+        }
+    }
+}
+
+type ResponseTuning = (f32, f32, f32, u8);
+const RESPONSE_MODES: [(&str, ResponseTuning); 3] = [
+    ("slow", (0.2, 0.18, 0.22, 6)),
+    ("default", (0.35, 0.35, 0.35, 12)),
+    ("fast", (0.65, 0.65, 0.7, 14)),
+];
+const BLEND_MODES: [(&str, f32); 3] = [("local", 0.0), ("balanced", 0.15), ("soft", 0.3)];
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct VisualizationModes {
+    response: Option<&'static str>,
+    spatial_blend: Option<&'static str>,
+}
+
+impl VisualizationModes {
+    fn from_settings(settings: &LiveSettings) -> Self {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.00001;
+        Self {
+            response: RESPONSE_MODES
+                .iter()
+                .find_map(|&(name, (smooth, rise, fall, step))| {
+                    (near(settings.smoothing_factor, smooth)
+                        && near(settings.rise_smoothing_factor, rise)
+                        && near(settings.fall_smoothing_factor, fall)
+                        && settings.max_color_step == step)
+                        .then_some(name)
+                }),
+            spatial_blend: BLEND_MODES
+                .iter()
+                .find_map(|&(name, blend)| near(settings.spatial_blend, blend).then_some(name)),
         }
     }
 }
@@ -777,30 +846,12 @@ pub async fn start_web_server(
     };
     let app = build_router(app_state)?;
     let tracker = TaskTracker::new();
+    let status_shutdown = shared.status_shutdown.clone();
     tracker.spawn(super::bonjour::manage(
         listener.local_addr()?.port(),
         bonjour_rx,
         shutdown.clone(),
     ));
-    let diagnostics_shutdown = shutdown.clone();
-    tracker.spawn(async move {
-        loop {
-            let video = shared.video_status.read().unwrap().clone();
-            let snapshot = if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
-                Diagnostics::default()
-            } else {
-                tokio::select! {
-                    _ = diagnostics_shutdown.cancelled() => break,
-                    snapshot = diagnostics::collect(video) => snapshot,
-                }
-            };
-            *shared.diagnostics.write().unwrap() = snapshot;
-            tokio::select! {
-                _ = diagnostics_shutdown.cancelled() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-            }
-        }
-    });
     tracker.spawn(async move {
         let listener = listener.tap_io(|socket| {
             // Deliver interactive replies and frame boundaries without Nagle batching.
@@ -809,7 +860,10 @@ pub async fn start_web_server(
             }
         });
         if let Err(error) = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .with_graceful_shutdown(async move {
+                shutdown.cancelled().await;
+                status_shutdown.cancel();
+            })
             .await
         {
             error!("Web control server failed: {}", error);
@@ -819,13 +873,43 @@ pub async fn start_web_server(
     Ok(tracker)
 }
 
+impl SharedState {
+    pub(crate) fn start_mqtt(
+        self: &Arc<Self>,
+        config: super::mqtt::MqttConfig,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let shared = self.clone();
+        tokio::spawn(super::mqtt::publish(
+            config,
+            self.status_changed.subscribe(),
+            move || {
+                let sync = shared.sync_status.read().unwrap();
+                let diagnostics = shared.diagnostics.read().unwrap();
+                serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pipeline_state": sync.pipeline_state,
+                    "requested_running": sync.requested_running,
+                    "hue_connected": shared.hue_connected.load(Ordering::Relaxed),
+                    "nanoleaf_connected": shared.nanoleaf_connected.load(Ordering::Relaxed),
+                    "diagnostics": &*diagnostics,
+                })
+            },
+            shutdown,
+        ))
+    }
+}
+
 fn build_router(state: AppState) -> anyhow::Result<Router> {
     let (router, mut document) = OpenApiRouter::<AppState>::new()
         .routes(routes!(status))
         .routes(routes!(histogram_trace))
+        .routes(routes!(status_events))
+        .routes(routes!(sample_diagnostics))
         .routes(routes!(display_status))
         .routes(routes!(display_control))
         .routes(routes!(preview_frame))
+        .routes(routes!(preview_events))
         .routes(routes!(stream_frame))
         .routes(routes!(nv12_stream))
         .routes(routes!(preview_render))
@@ -834,6 +918,8 @@ fn build_router(state: AppState) -> anyhow::Result<Router> {
         .routes(routes!(stop))
         .routes(routes!(toggle))
         .routes(routes!(settings))
+        .routes(routes!(patch_settings))
+        .routes(routes!(set_visualization_mode))
         .routes(routes!(apply_preset))
         .routes(routes!(reset_preset))
         .routes(routes!(update_nanoleaf_alignment))
@@ -993,6 +1079,26 @@ async fn preview_frame(State(state): State<AppState>) -> Response {
             },
         ),
     }
+}
+
+/// Publish small HDMI thumbnails while a preview subscriber is connected.
+#[utoipa::path(get, path = "/api/preview/events", tag = "LG Hue Sync",
+    responses((status = 200, description = "Server-sent preview thumbnails", content_type = "text/event-stream")))]
+async fn preview_events(State(state): State<AppState>) -> impl IntoResponse {
+    let receiver = state.shared.preview.subscribe();
+    let shutdown = state.shared.status_shutdown.clone();
+    let stream =
+        futures_util::stream::unfold((receiver, shutdown), |(mut frames, shutdown)| async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => None,
+                result = frames.changed() => {
+                    result.ok()?;
+                    let frame = frames.borrow_and_update().clone();
+                    Some((Event::default().json_data(frame.as_deref()), (frames, shutdown)))
+                }
+            }
+        });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 /// Export RGB pixels from the existing capture; encode on the companion host.
@@ -1197,10 +1303,17 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
     let bonjour_enabled = *state.bonjour.lock().await.borrow();
     let active_preset = shared.active_preset.read().unwrap().clone();
     let preset_modified = shared.preset_modified();
+    let settings = shared.current_settings.read().unwrap().clone();
     Json(StatusResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        settings_patch_supported: true,
         active_preset,
         preset_modified,
-        diagnostics: shared.diagnostics.read().unwrap().clone(),
+        diagnostics: if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
+            Diagnostics::default()
+        } else {
+            shared.diagnostics.read().unwrap().clone()
+        },
         bonjour_enabled,
         is_syncing: sync.pipeline_state == SyncState::Running,
         sync,
@@ -1217,7 +1330,17 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         nanoleaf_ip: shared.nanoleaf_ip.read().unwrap().clone(),
         capture_hardware: shared.capture_hardware.load(Ordering::Relaxed),
         capture_resolution: shared.capture_resolution.read().unwrap().clone(),
-        settings: shared.current_settings.read().unwrap().clone(),
+        visualization_modes: VisualizationModes::from_settings(&settings),
+        settings,
+        display_enabled: if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
+            None
+        } else {
+            shared
+                .display_observed_at
+                .lock()
+                .unwrap()
+                .map(|_| !shared.display_off.load(Ordering::Relaxed))
+        },
         nanoleaf_colors: shared.live_nanoleaf_colors.read().unwrap().clone(),
         hue_colors: shared.live_hue_colors.read().unwrap().clone(),
         hue_zones: shared.hue_zones.read().unwrap().clone(),
@@ -1238,6 +1361,52 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
 async fn histogram_trace() -> Json<Vec<crate::capture::histogram::TraceEntry>> {
     let trace = crate::capture::histogram::TRACE.lock().unwrap();
     Json(trace.iter().copied().collect())
+}
+
+/// Send the current status and subsequent changes over one LAN connection.
+#[utoipa::path(get, path = "/api/status/events", tag = "LG Hue Sync",
+    responses((status = 200, description = "Server-sent status snapshots", content_type = "text/event-stream")))]
+async fn status_events(State(state): State<AppState>) -> impl IntoResponse {
+    let changes = state.shared.status_changed.subscribe();
+    let stream = futures_util::stream::unfold(
+        (state, changes, true),
+        |(state, mut changes, first)| async move {
+            if state.shared.status_shutdown.is_cancelled() {
+                return None;
+            }
+            if !first {
+                tokio::select! {
+                    _ = state.shared.status_shutdown.cancelled() => return None,
+                    result = changes.changed() => result.ok()?,
+                };
+            }
+            let Json(snapshot) = status(State(state.clone())).await;
+            Some((
+                Event::default().json_data(snapshot),
+                (state, changes, false),
+            ))
+        },
+    );
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Sample extended diagnostics on request and publish the result to subscribers.
+#[utoipa::path(post, path = "/api/diagnostics/sample", tag = "LG Hue Sync",
+    responses((status = 200, body = Diagnostics)))]
+async fn sample_diagnostics(State(state): State<AppState>) -> Json<Diagnostics> {
+    let shared = &state.shared;
+    let Ok(_sample) = shared.diagnostics_sample.try_lock() else {
+        return Json(shared.diagnostics.read().unwrap().clone());
+    };
+    let video = shared.video_status.read().unwrap().clone();
+    let snapshot = if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
+        Diagnostics::default()
+    } else {
+        diagnostics::collect(video).await
+    };
+    *shared.diagnostics.write().unwrap() = snapshot.clone();
+    shared.publish_status();
+    Json(snapshot)
 }
 
 /// Save and apply the Bonjour discovery preference without restarting the daemon.
@@ -1278,6 +1447,7 @@ async fn set_bonjour(
     sender.send(enabled).map_err(|_| {
         ApiError::SetupFailed("discovery controller stopped after saving".to_string())
     })?;
+    state.shared.publish_status();
     Ok(Json(request))
 }
 
@@ -1298,6 +1468,7 @@ async fn display_status(State(state): State<AppState>) -> Result<Json<DisplaySta
     if let Some(enabled) = enabled {
         state.shared.display_off.store(!enabled, Ordering::Relaxed);
         *state.shared.display_observed_at.lock().unwrap() = Some(std::time::Instant::now());
+        state.shared.publish_status();
     }
     Ok(Json(DisplayState { enabled }))
 }
@@ -1340,6 +1511,7 @@ async fn display_control(
     if let Some(enabled) = actual {
         state.shared.display_off.store(!enabled, Ordering::Relaxed);
         *state.shared.display_observed_at.lock().unwrap() = Some(std::time::Instant::now());
+        state.shared.publish_status();
     }
     Ok(Json(DisplayState { enabled: actual }))
 }
@@ -1421,6 +1593,81 @@ async fn settings(
 ) -> Result<Json<StatusMessage>, ApiError> {
     settings.validate()?;
     state.shared.apply_settings(settings).await?;
+    Ok(Json(StatusMessage { status: "ok" }))
+}
+
+/// Apply only the supplied tuning fields against the latest settings.
+#[utoipa::path(
+    patch, path = "/api/settings", tag = "LG Hue Sync",
+    request_body = serde_json::Value,
+    responses((status = 200, body = StatusMessage), (status = 400, body = ErrorResponse))
+)]
+async fn patch_settings(
+    State(state): State<AppState>,
+    Json(patch): Json<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Json<StatusMessage>, ApiError> {
+    let _guard = state.shared.settings_update_lock.lock().await;
+    let mut current = serde_json::to_value(&*state.shared.current_settings.read().unwrap())
+        .map_err(|_| ApiError::SetupFailed("Could not read live settings".into()))?;
+    let fields = current.as_object_mut().expect("LiveSettings is a struct");
+    for (key, value) in patch {
+        let field = fields
+            .get_mut(&key)
+            .ok_or_else(|| ApiError::BadRequest(format!("Unknown live setting: {key}")))?;
+        *field = value;
+    }
+    let settings = serde_json::from_value(current)
+        .map_err(|_| ApiError::BadRequest("Invalid live settings".into()))?;
+    state.shared.apply_settings_locked(settings).await?;
+    Ok(Json(StatusMessage { status: "ok" }))
+}
+
+/// Change one visualization mode without replacing other live settings.
+#[utoipa::path(
+    post, path = "/api/visualization/{axis}/{mode}", tag = "LG Hue Sync",
+    params(
+        ("axis" = String, Path, description = "response or spatial_blend"),
+        ("mode" = String, Path, description = "slow, default, fast for response; local, balanced, soft for spatial_blend")
+    ),
+    responses(
+        (status = 200, body = StatusMessage),
+        (status = 400, body = ErrorResponse),
+        (status = 502, body = ErrorResponse)
+    )
+)]
+async fn set_visualization_mode(
+    State(state): State<AppState>,
+    Path((axis, mode)): Path<(String, String)>,
+) -> Result<Json<StatusMessage>, ApiError> {
+    let invalid = || ApiError::BadRequest("Unknown visualization axis or mode".to_string());
+    match axis.as_str() {
+        "response" => {
+            let &(_, (smooth, rise, fall, step)) = RESPONSE_MODES
+                .iter()
+                .find(|(name, _)| *name == mode)
+                .ok_or_else(invalid)?;
+            state
+                .shared
+                .update_settings(|settings| {
+                    settings.smoothing_factor = smooth;
+                    settings.rise_smoothing_factor = rise;
+                    settings.fall_smoothing_factor = fall;
+                    settings.max_color_step = step;
+                })
+                .await?;
+        }
+        "spatial_blend" => {
+            let &(_, blend) = BLEND_MODES
+                .iter()
+                .find(|(name, _)| *name == mode)
+                .ok_or_else(invalid)?;
+            state
+                .shared
+                .update_settings(|settings| settings.spatial_blend = blend)
+                .await?;
+        }
+        _ => return Err(invalid()),
+    }
     Ok(Json(StatusMessage { status: "ok" }))
 }
 
@@ -1675,6 +1922,7 @@ async fn test_pattern(
     let pattern = CalibrationPattern::parse(&pattern)
         .ok_or_else(|| ApiError::BadRequest("unknown test pattern".to_string()))?;
     *state.shared.calibration_pattern.write().unwrap() = pattern;
+    state.shared.publish_status();
     Ok(Json(StatusMessage { status: "ok" }))
 }
 
@@ -2314,7 +2562,7 @@ mod tests {
         let tasks = start_web_server(0, false, shared, PathBuf::new(), shutdown.clone())
             .await
             .unwrap();
-        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks.len(), 2);
         tasks.close();
         shutdown.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(1), tasks.wait())
@@ -2421,13 +2669,16 @@ mod tests {
         let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(document["info"]["version"], env!("CARGO_PKG_VERSION"));
         let paths = document["paths"].as_object().unwrap();
-        assert_eq!(paths.len(), 24);
+        assert_eq!(paths.len(), 28);
         for (path, method) in [
             ("/api/status", "get"),
             ("/api/histogram/trace", "get"),
+            ("/api/status/events", "get"),
+            ("/api/diagnostics/sample", "post"),
             ("/api/display", "get"),
             ("/api/display/{action}", "post"),
             ("/api/preview/frame", "get"),
+            ("/api/preview/events", "get"),
             ("/api/stream/frame", "get"),
             ("/api/stream/nv12", "get"),
             ("/api/preview/render", "post"),
@@ -2436,6 +2687,8 @@ mod tests {
             ("/api/stop", "post"),
             ("/api/toggle", "post"),
             ("/api/settings", "post"),
+            ("/api/settings", "patch"),
+            ("/api/visualization/{axis}/{mode}", "post"),
             ("/api/presets/{name}", "post"),
             ("/api/presets/{name}/reset", "post"),
             ("/api/nanoleaf/alignment", "post"),
@@ -2523,6 +2776,132 @@ mod tests {
         assert!(settings.validate().is_ok());
         settings.saturation_boost = 0.49;
         assert!(settings.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn status_subscription_sends_initial_and_command_state() {
+        use tower::ServiceExt;
+        let (app, mut commands) = test_router();
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/api/status/events")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let mut body = response.into_body().into_data_stream();
+        use futures_util::StreamExt;
+        let initial = body.next().await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&initial)
+            .unwrap()
+            .contains("\"requested_running\":true"));
+        let result = app
+            .oneshot(
+                axum::http::Request::post("/api/stop")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        assert!(matches!(commands.recv().await, Some(ControlCommand::Stop)));
+        let changed = tokio::time::timeout(std::time::Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&changed)
+            .unwrap()
+            .contains("\"requested_running\":false"));
+    }
+
+    #[tokio::test]
+    async fn tuning_patch_preserves_other_settings_and_rejects_invalid_values() {
+        use tower::ServiceExt;
+        let (app, mut commands) = test_router();
+        for (body, expected) in [
+            (r#"{"brightness_multiplier":9}"#, StatusCode::BAD_REQUEST),
+            (r#"{"unknown":true}"#, StatusCode::BAD_REQUEST),
+            (r#"{"brightness_multiplier":1.5}"#, StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::patch("/api/settings")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected != StatusCode::OK {
+                assert!(commands.try_recv().is_err());
+            }
+        }
+        let Some(ControlCommand::ApplySettings(updated)) = commands.recv().await else {
+            panic!("expected settings update");
+        };
+        assert_eq!(updated.brightness_multiplier, 1.5);
+        assert_eq!(updated.gamma, settings().gamma);
+    }
+
+    #[tokio::test]
+    async fn visualization_modes_patch_independent_settings_and_report_custom_values() {
+        use tower::ServiceExt;
+        let (app, mut commands) = test_router();
+        let post = |path| {
+            axum::http::Request::post(path)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(post("/api/visualization/response/soft"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(
+            app.clone()
+                .oneshot(post("/api/visualization/response/slow"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let Some(ControlCommand::ApplySettings(slow)) = commands.recv().await else {
+            panic!("expected response update");
+        };
+        assert_eq!(slow.max_color_step, 6);
+        assert_eq!(slow.spatial_blend, settings().spatial_blend);
+        assert_eq!(
+            app.oneshot(post("/api/visualization/spatial_blend/soft"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let Some(ControlCommand::ApplySettings(mut combined)) = commands.recv().await else {
+            panic!("expected spatial blend update");
+        };
+        assert_eq!(combined.brightness_multiplier, slow.brightness_multiplier);
+        assert_eq!(combined.spatial_blend, 0.3);
+        assert_eq!(
+            VisualizationModes::from_settings(&combined).response,
+            Some("slow")
+        );
+        assert_eq!(
+            VisualizationModes::from_settings(&combined).spatial_blend,
+            Some("soft")
+        );
+        combined.max_color_step = 19;
+        assert_eq!(VisualizationModes::from_settings(&combined).response, None);
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ Use `<tv-ip>` explicitly. Never add a private address or populated configuration
 
 ## Local gate
 
-Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) before running host checks. CI uses nextest 0.9.146.
+Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) before running host checks. CI uses nextest 0.9.152.
 
 ```bash
 make check
@@ -14,7 +14,7 @@ Run only the Rust tests with `make test` or `cargo nextest run --locked`.
 
 ### Optional Nix development environment
 
-`nix develop` supplies Rust 1.99.1 with rustfmt, Clippy and the ARMv7 standard library,
+`nix develop` supplies Rust 1.100.1 with rustfmt, Clippy and the ARMv7 standard library,
 plus nextest, uv/Python, Bun/Node, pkg-config and host build/package utilities. The
 checked-in `flake.lock` pins nixpkgs and rust-overlay. Supported hosts are Apple
 Silicon macOS and ARM64/x86-64 Linux. Nix runs on the build computer, not the TV.
@@ -84,17 +84,17 @@ poll. Failed feeds use bounded one-shot fallback and two-second reconnect delays
 Startup and explicit display-control requests still use bounded one-shot queries.
 Automatic capture cadence uses the connected MAIN HDMI plane's reported frame rate;
 the dashboard's video snapshot shares the cached video subscription. Audio-driver,
-ARC and cached genre diagnostics retain their independent two-second collection cycle.
+ARC and cached genre diagnostics are sampled on request.
 No foreground-app identifiers, titles or reply bodies are exposed in error logs.
 
-A known MAIN HDMI disconnect/mute or change in port, dimensions or frame rate
+A known MAIN HDMI disconnect/mute or change in port, dimensions, frame rate or reported dynamic range
 arms a separate transition hold. The daemon replays the last successful output
 without updating sampling history until a ready signal supplies a non-black frame,
 for at most five seconds. Further format notifications cannot extend the same hold.
 The ordinary pixel-black hold/fade remains active outside that window. Stop, standby,
 unsupported apps, output disable and terminal capture faults retain priority; a
-lost event feed cancels the transition hold. Capture errors retain their existing
-recovery limits and status. No hardware frame or cached output is fabricated.
+lost event feed cancels the transition hold. Temporary buffer unavailability during the hold retries the current capture session.
+If the hold expires while buffers remain unavailable, normal bounded recovery resumes. No hardware frame or cached output is fabricated.
 
 For TV validation, observe HDMI → app/Home → HDMI, verify capture release and
 automatic recovery, then repeat after manual Stop to confirm it stays stopped.
@@ -114,8 +114,9 @@ The transfer action reads `TV_IP=<tv-ip>` from `~/.config/lg-hue-sync/device.env
 
 Ordinary builds and transfers no longer require Docker after native setup.
 **Update Rust toolchain** refreshes rustup stable, runs host checks, and builds
-natively. Docker must be running for explicit fallback/image/cache operations;
-`make docker-toolchain-update` refreshes its image separately. Transfer preserves
+natively. The selected container runtime must be running for explicit fallback,
+image, and cache operations. `make docker-toolchain-update` refreshes the builder
+image. Transfer preserves
 the TV's paired `config.json`, verifies the uploaded binary checksum, and restarts
 the daemon.
 
@@ -134,12 +135,28 @@ Required result: 32-bit ARM Linux ELF with no required symbol newer than `GLIBC_
 against the extracted Buster sysroot. See setup below. Missing native tools fail
 with setup/fallback instructions; no automatic toolchain switch occurs.
 
+### Container build with Docker or Kiri
+
+```bash
+# Docker Desktop or Docker Engine with its context active
+make build-docker
+
+# Kiri on macOS after opening the app and setting up its Docker context
+DOCKER_CONTEXT=kiri make build-docker
+```
+
+Kiri uses the `docker` CLI through its Docker-compatible engine. If `kiri` is
+already the active context, `make build-docker` works directly. The explicit
+`DOCKER_CONTEXT` applies to that invocation. Docker users and Linux CI can keep
+their existing setup. [Kiri build documentation](https://docs.runkiri.com/docker/builds/)
+
 `make build-docker` explicitly uses `docker/Dockerfile.cross`, which bakes the
 archived Buster packages, stable Rust, ARM target and linker into the cached
 builder. The image stays at its installed Rust version until
-`make docker-toolchain-update` refreshes it. Named Cargo/target volumes preserve
-incremental fallback builds. `make cross-clean` removes the image and those
-volumes; it does not remove the native SDK/sysroot/cache.
+`make docker-toolchain-update` refreshes it. Docker and Kiri keep their own
+images and named Cargo/target volumes. Use the intended context for image and
+cache operations. `make cross-clean` removes the builder images and volumes in
+that context while preserving the native SDK, sysroot, and cache.
 
 Codex and local developers use the native default. Linux GitHub Actions explicitly
 runs `make build-docker`; its ordinary job separately checks formatting, host
@@ -257,6 +274,12 @@ checks and supervised TV validation. No candidate is copied, deployed or
 published by this command. The native build remains the default and the cached
 Docker build remains the validated fallback.
 
+## Optional MQTT output
+
+Add an `mqtt` object to the TV's local QSync configuration and restart the daemon to enable publishing. Set `host` to the broker address and `client_id` to a unique ID using letters, digits, underscores, or hyphens. Set `port` as needed. It defaults to 1883. For TLS, set `tls` to true and use your broker's TLS port and a certificate trusted by the TV. The optional `username` and `password` must be supplied together over TLS. Omit the object to disable MQTT.
+
+QSync publishes retained JSON at `qsync/<client_id>/status` and retained `online` or `offline` at `qsync/<client_id>/availability`. The payload includes pipeline state, output connections, daemon version, and the most recently sampled signal diagnostics. Configure Home Assistant MQTT sensors against these topics if you want MQTT consumers. The QSync integration already exposes its native entities through the existing status stream. Bonjour advertises the web dashboard independently.
+
 ## First install
 
 Root SSH must already work; rooting is a separate owner action.
@@ -332,7 +355,7 @@ The HTTP API remains unauthenticated and LAN-only. JSON extraction failures can 
 
 ## Captured-frame tuning preview
 
-Capture is explicit: press **Capture frame** once, then tune against that frozen image. There is no continuous preview mode. **Light regions** is a touch-sized pressed-state button that shows or hides the overlay. The Tuning workspace stacks Ambient style, a full-width adjusted-image preview with optional light-region overlays, a compact preview toolbar and a horizontally scrolling bank of vertical faders. Fader thumbs and values enlarge on focus without changing track geometry. Preview limitations are available from its info control; faders show contextual help below the bank. Devices, Calibration and Maintenance live on the Devices tab. It can capture an in-memory RGB thumbnail from QSync's existing hardware HDMI frames. It never starts a second capture pipeline. Copying is demand-driven, capped at 128 × 72 and one frame per second, with a two-second lease. Leaving Tuning or hiding the page stops browser requests; the capture loop skips copying once the lease expires. Source pause clears the cached frame. Frozen thumbnails remain in the browser until replaced or the page closes.
+Press **Capture frame** to tune against a frozen image. Enable **Live HDMI preview** to subscribe to unadjusted thumbnails at up to one frame per second. **Light regions** is a touch-sized pressed-state button that shows or hides the overlay. The Tuning workspace stacks Ambient style, a full-width adjusted-image preview with optional light-region overlays, a compact preview toolbar and a horizontally scrolling bank of vertical faders. Fader thumbs and values enlarge on focus without changing track geometry. Preview limitations are available from its info control; faders show contextual help below the bank. Devices, Calibration and Maintenance live on the Devices tab. It can capture an in-memory RGB thumbnail from QSync's existing hardware HDMI frames. It never starts a second capture pipeline. Copying is demand-driven, capped at 128 × 72 and one frame per second, with a two-second lease. Leaving Tuning or hiding the page closes the live subscription. A frozen-frame request can keep the two-second lease alive. Source pause clears the cached frame. Frozen thumbnails remain in the browser until replaced or the page closes.
 
 `GET /api/preview/frame` returns a recent thumbnail, 202 while waiting, or 409 when hardware sync is not running. `POST /api/preview/render` applies the shared Rust static colour transform to supplied bounded RGB pixels without changing settings. Rendering permits one worker and at most ten requests per second; dashboard edits debounce at 200 ms. JSON bodies are limited to 512 KiB. Responses use `Cache-Control: no-store`; no images are written to disk. Like the existing unauthenticated HTTP API, preview endpoints are available to clients that can reach the TV's LAN port.
 
@@ -415,13 +438,13 @@ is retained for transport comparisons. Neither mode writes TV settings or starts
 capture when QSync is stopped. Run `uv run --no-project python
 scripts/test_hls_screen.py` for companion checks.
 
-The dashboard's Diagnostics tab shows display-driver output refresh/state, scaled video-plane size, HDMI video timing, internal decoder video, eARC/output routing and QSync capture/output rates. Output refresh is separate from content frame rate; plane size is not a panel-resolution measurement. Internal video requires a connected MAIN VDEC plane. HDMI transport and decoder details remain omitted from the dashboard pending further validation. `GET /api/status` includes a cached `diagnostics` snapshot and `sampled_unix_ms`; hardware queries run in the background at most once per two-second cycle, independent of browser refresh. Known standby clears diagnostics instead of polling hardware. Missing or stale fields remain unavailable.
+The dashboard's Diagnostics tab shows display-driver output refresh/state, scaled video-plane size, HDMI video timing, internal decoder video, eARC/output routing and QSync capture/output rates. Output refresh is separate from content frame rate; plane size is not a panel-resolution measurement. Internal video requires a connected MAIN VDEC plane. HDMI transport and decoder details remain omitted from the dashboard pending further validation. `GET /api/status` includes a cached `diagnostics` snapshot and `sampled_unix_ms`; opening Diagnostics or selecting **Refresh diagnostics** samples the hardware. Known standby returns an empty snapshot. `GET /api/status/events` publishes the initial status and later updates. `GET /api/preview/events` publishes thumbnails while a client subscribes. Missing or stale fields remain unavailable.
 
 Video and ARC state use the shared bounded Luna query transport. Driver reads are restricted to the HDMI, decoder, sound-output and VBE status files, each limited to 64 KiB. These are read-only observations; no routing, format, capture or receiver settings are changed. Active decoder state is required before trusting audio metadata. A MAT carrier rate is not the source content's sample rate; PCM output channel counts are not the receiver's speaker layout. Atmos is labelled as TV-reported. Bit depth remains unavailable without a validated field.
 
 The **LG genre analysis** card reads `luna://com.webos.service.nnproxy/picture/get` with `{"type":"GENRE","command":"data"}` through the same bounded transport and background cycle. It displays LG's reported selection and raw Standard, Sports, Animation and Movie scores. Scores may exceed 10000 because LG combines other inputs; they are not confidence percentages. The receipt timestamp only dates the cache read: the service exposes no verified inference timestamp, so even recent replies may contain old classifications while LG AI is disabled. All-zero scores have no displayed classification. Missing or malformed replies clear the card; stale or disconnected snapshots suppress its selection and scores. Standby clears it with other diagnostics.
 
-This observation does not enable LG AI, register its native genre-change callback, start inference or change lighting. Cached polling is deliberate: the native subscription path registers a callback whose ownership has not been qualified. No separate capture or model runtime is added. See [LG AI and tone-mapping research boundaries](lg-ai-research.md) for shared-capture, LUT and custom-inference considerations.
+This observation does not enable LG AI, register its native genre-change callback, start inference or change lighting. Reading the cached classification is deliberate: the native subscription path registers a callback whose ownership has not been qualified. No separate capture or model runtime is added. See [LG AI and tone-mapping research boundaries](lg-ai-research.md) for shared-capture, LUT and custom-inference considerations.
 
 ## Bonjour discovery (off by default)
 
@@ -466,7 +489,7 @@ Default behavior preserves `config.json` in a timestamped backup directory. Use 
 
 ## Diagnostics
 
-Capture skips the first three consecutive unavailable frames. A fourth unavailable frame or an explicit backend transition releases the driver and retries after 750 ms, 1.5 s, then 3 s. Thirty seconds of valid hardware frames resets this recovery budget. Invalid frame layouts or an exhausted budget pause sync; the dashboard remains available, and **Start** or **Restart** permits a manual retry. Native failures retain their backend, operation, and return code in the daemon log. Hardware initialization retries use exponential backoff capped at 16 seconds.
+Capture skips the first three consecutive unavailable frames. Outside the signal-transition hold, a fourth unavailable frame or an explicit backend restart request releases the driver and retries after 750 ms, 1.5 s, then 3 s. Thirty seconds of valid hardware frames resets this recovery budget. Invalid frame layouts or an exhausted budget pause sync; the dashboard remains available, and **Start** or **Restart** permits a manual retry. Native failures retain their backend, operation, and return code in the daemon log. Hardware initialization retries use exponential backoff capped at 16 seconds.
 
 Full deployment installs `lg-hue-sync-log.timer`, which checks `daemon.log` every minute and truncates it in place at 1 MiB (1,048,576 bytes). The timer permits temporary size overshoot between checks, discards the previous log contents, and retains no archives. It preserves the inode used by the daemon's append-only stdout/stderr, so sync does not restart. The webOS Brew boot hook restores the timer after reboot; uninstall removes it. No Rust dependency or firmware-wide logging setting changes.
 
