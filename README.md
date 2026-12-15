@@ -9,6 +9,8 @@ Ambient lighting for rooted LG webOS TVs. A Rust daemon on the TV reads the colo
 
 This is a fork of [adeze/lg-hue-sync](https://github.com/adeze/lg-hue-sync). On webOS 24/25 it keeps syncing inside streaming apps, DRM-protected video included, by reading colour statistics from the TV's video hardware. It also reacts faster to the picture, with strobe boost and a Dynamic response mode, adds Home Assistant control over MQTT and a Magic Remote mode for the dashboard on the TV, and installs from the Homebrew Channel.
 
+![The lg-hue-sync dashboard showing presets, device status and live lighting controls](docs/dashboard.png)
+
 ## Install with the Homebrew Channel
 
 On a rooted TV with the [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel):
